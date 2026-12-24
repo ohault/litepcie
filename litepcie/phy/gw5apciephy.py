@@ -26,7 +26,8 @@ class GW5APCIEPHY(LiteXModule):
     qword_aligned = False
 
     def __init__(self, platform, pads, nlanes=1, data_width=256, pcie_data_width=256, cd="sys",
-        bar0_size=0x100000):
+        bar0_size=0x100000, with_tx_packet_buffer=False, tx_wait_mode="same_cycle",
+        with_tl_counters=False):
         # Streams ---------------------------------------------------------------------------------
         self.sink   = stream.Endpoint(phy_layout(data_width))
         self.source = stream.Endpoint(phy_layout(data_width))
@@ -111,17 +112,53 @@ class GW5APCIEPHY(LiteXModule):
         tl_tx_data       = Signal(pcie_data_width)
         tl_tx_valid      = Signal(8)
 
+        # with_tx_packet_buffer: only present a TLP to the hard IP once it is complete in the pcie
+        # domain, so its beats stay contiguous after the CDC/width conversion.
         self.tx_datapath = PHYTXDatapath(
-            core_data_width = data_width,
-            pcie_data_width = pcie_data_width,
-            clock_domain    = cd)
+            core_data_width    = data_width,
+            pcie_data_width    = pcie_data_width,
+            clock_domain       = cd,
+            with_packet_buffer = with_tx_packet_buffer)
         s_axis_tx = self.tx_datapath.source
+        # tx_wait_mode: "same_cycle" (default) takes a beat when valid and wait is low in the same
+        # cycle. "two_cycle" only presents and takes a beat when wait is low in this cycle and the
+        # previous one, which is also correct if the hard IP's wait takes effect a cycle late
+        # (its timing is not documented); it adds a bubble after each wait.
+        assert tx_wait_mode in ["same_cycle", "two_cycle"]
+        tl_tx_take = Signal()
+        if tx_wait_mode == "two_cycle":
+            tl_tx_ready_d = Signal()
+            self.sync.pcie += tl_tx_ready_d.eq(tl_tx_ready)
+            self.comb += tl_tx_take.eq(~tl_tx_ready & ~tl_tx_ready_d)
+        else:
+            self.comb += tl_tx_take.eq(~tl_tx_ready)
         self.comb += [
             self.sink.connect(self.tx_datapath.sink),
-            s_axis_tx.ready.eq(~tl_tx_ready),
+            s_axis_tx.ready.eq(tl_tx_take),
         ]
         for i in range(8):
-            self.comb += tl_tx_valid[7-i].eq(Reduce("OR", s_axis_tx.be[i*4:(i+1)*4]) & s_axis_tx.valid)
+            self.comb += tl_tx_valid[7-i].eq(Reduce("OR", s_axis_tx.be[i*4:(i+1)*4]) & s_axis_tx.valid & tl_tx_take)
+
+        # TL counters (debug): beats presented while wait is high, TLP starts and ends sent and
+        # received, in the pcie domain.
+        if with_tl_counters:
+            self._tl_counters = CSRStatus(fields=[
+                CSRField("tx_wait_valid", size=8, description="TX beats valid while tl_tx_wait (wraps)."),
+                CSRField("tx_sop",        size=8, description="TX start-of-TLP beats taken (wraps)."),
+                CSRField("tx_eop",        size=8, description="TX end-of-TLP beats taken (wraps)."),
+                CSRField("rx_sop",        size=8, description="RX start-of-TLP beats (wraps)."),
+            ])
+            tx_wait_valid = Signal(8)
+            tx_sop        = Signal(8)
+            tx_eop        = Signal(8)
+            rx_sop        = Signal(8)
+            self.tl_rx_sop_count = rx_sop
+            self.sync.pcie += [
+                If(s_axis_tx.valid & tl_tx_ready, tx_wait_valid.eq(tx_wait_valid + 1)),
+                If(s_axis_tx.valid & tl_tx_take & s_axis_tx.first, tx_sop.eq(tx_sop + 1)),
+                If(s_axis_tx.valid & tl_tx_take & s_axis_tx.last,  tx_eop.eq(tx_eop + 1)),
+            ]
+            self.specials += MultiReg(Cat(tx_wait_valid, tx_sop, tx_eop, rx_sop), self._tl_counters.status, "sys")
 
         self.comb += self.swap_dwords(s_axis_tx.dat, tl_tx_data)
 
@@ -142,6 +179,14 @@ class GW5APCIEPHY(LiteXModule):
             self.comb += m_axis_rx.be[i*4: (i+1)*4].eq(Replicate(tl_rx_valid[7-i], 4))
 
         self.comb += self.swap_dwords(tl_rx_data, m_axis_rx.dat)
+
+        if with_tl_counters:
+            # Registered first: TL_RX_VALID leaves the hard IP late (no margin for a counter enable).
+            rx_sop_seen = Signal()
+            self.sync.pcie += [
+                rx_sop_seen.eq(m_axis_rx.valid & m_axis_rx.first),
+                If(rx_sop_seen, self.tl_rx_sop_count.eq(self.tl_rx_sop_count + 1)),
+            ]
 
         # MSI CDC (FPGA --> HOST) ------------------------------------------------------------------
         msi_int_status = Signal()
@@ -191,8 +236,8 @@ class GW5APCIEPHY(LiteXModule):
             # TLP Transmit Interface ---------------------------------------------------------------
             # TLP Transmit Interface Ports
             i_PCIE_Controller_Top_pcie_tl_tx_valid_i      = tl_tx_valid,
-            i_PCIE_Controller_Top_pcie_tl_tx_eop_i        = s_axis_tx.last,
-            i_PCIE_Controller_Top_pcie_tl_tx_sop_i        = s_axis_tx.first, # CHECKME/FIXME: Verify it's generated by LitePCie.
+            i_PCIE_Controller_Top_pcie_tl_tx_eop_i        = s_axis_tx.last  & tl_tx_take,
+            i_PCIE_Controller_Top_pcie_tl_tx_sop_i        = s_axis_tx.first & tl_tx_take, # CHECKME/FIXME: Verify it's generated by LitePCie.
             i_PCIE_Controller_Top_pcie_tl_tx_data_i       = tl_tx_data,
             o_PCIE_Controller_Top_pcie_tl_tx_wait_o       = tl_tx_ready,
             # TLP Transmit Credit Interface Ports
